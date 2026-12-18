@@ -132,8 +132,9 @@ return 1
 `)
 
 	// destroyCleanupDispatchesScript removes all unsettled per-dispatch records
-	// while the exact cleanup owner holds its Redis-time lease. Settled records
-	// are self-bounded by DispatchResultRetention and need no generation index.
+	// and the job admission entries while the exact cleanup owner holds its
+	// Redis-time lease. Settled records are self-bounded by
+	// DispatchResultRetention and need no generation index.
 	destroyCleanupDispatchesScript = redis.NewScript(`
 local clock = redis.call("TIME")
 local now = (tonumber(clock[1]) * 1000) + math.floor(tonumber(clock[2]) / 1000)
@@ -148,7 +149,7 @@ local records = redis.call("SMEMBERS", KEYS[2])
 if #records > 0 then
     redis.call("DEL", unpack(records))
 end
-redis.call("DEL", KEYS[2])
+redis.call("DEL", KEYS[2], KEYS[3])
 return 1
 `)
 )
@@ -286,8 +287,9 @@ func cleanupPoolResources(
 	return nil
 }
 
-// destroyPoolDispatches deletes every active dispatch record and its bounded
-// generation index under the current cleanup lease.
+// destroyPoolDispatches deletes every active dispatch record, its bounded
+// generation index and the job admission entries under the current cleanup
+// lease.
 func destroyPoolDispatches(
 	ctx context.Context,
 	rdb *redis.Client,
@@ -300,6 +302,7 @@ func destroyPoolDispatches(
 		[]string{
 			poolCleanupGenerationsKey(pool),
 			dispatchActiveKey(resource),
+			jobAdmissionsKey(resource),
 		},
 		generation,
 		owner,

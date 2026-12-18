@@ -27,6 +27,7 @@ import (
 	"goa.design/clue/log"
 
 	"goa.design/pulse/internal/rmapwire"
+	"goa.design/pulse/internal/streamwire"
 	"goa.design/pulse/pulse"
 	"goa.design/pulse/rmap"
 	"goa.design/pulse/streaming"
@@ -808,6 +809,7 @@ func (node *Node) publishDispatchRecord(
 		rmapUpdateChannel(node.resources.jobPending),
 		dispatchRecordKey(node.resources.dispatches, dispatchID),
 		dispatchActiveKey(node.resources.dispatches),
+		jobAdmissionsKey(node.resources.dispatches),
 		rmapContentKey(node.resources.nodeKeepAlive),
 	},
 		key,
@@ -875,6 +877,8 @@ func (node *Node) settleDispatch(ctx context.Context, key, dispatchID string, re
 		rmapUpdateChannel(node.resources.jobPending),
 		dispatchRecordKey(node.resources.dispatches, dispatchID),
 		dispatchActiveKey(node.resources.dispatches),
+		rmapContentKey(node.resources.jobPayloads),
+		jobAdmissionsKey(node.resources.dispatches),
 	}, key, dispatchID, "active", node.resources.generation, "physical_key",
 		"", errorText, "events", node.dispatchResultRetention.Milliseconds()).Result()
 	if err != nil {
@@ -1025,6 +1029,15 @@ func dispatchRecordKey(resource, dispatchID string) string {
 // dispatchActiveKey indexes only unsettled records for exact cleanup.
 func dispatchActiveKey(resource string) string {
 	return fmt.Sprintf("pulse:pool:dispatch:%s:active", hex.EncodeToString([]byte(resource)))
+}
+
+// jobAdmissionsKey names the hash that maps each job key to the pool-stream ID
+// of the start event that admitted its current run. The pool stream orders
+// every admission and stop, so a stop applies to a run only when the run's
+// admission precedes it. An entry exists only while the key has a saved
+// payload or a pending dispatch.
+func jobAdmissionsKey(resource string) string {
+	return fmt.Sprintf("pulse:pool:dispatch:%s:admissions", hex.EncodeToString([]byte(resource)))
 }
 
 // poolBoundaryError maps Redis-owned pool contracts to typed public errors.
@@ -1756,6 +1769,9 @@ func (node *Node) routeWorkerEvent(ev *streaming.Event) error {
 	if err != nil {
 		return err
 	}
+	if ev.EventName == evStopJob {
+		return node.routeStop(stream, wid, key, ev)
+	}
 	eventID, err := stream.Add(context.Background(), ev.EventName, marshalEnvelope(node.ID, ev.Payload), options.WithOnlyIfStreamExists())
 	if err != nil {
 		return fmt.Errorf("routeWorkerEvent: failed to add event %s to worker stream %q: %w", ev.EventName, workerStreamName(wid), err)
@@ -1777,6 +1793,49 @@ func (node *Node) routeWorkerEvent(ev *streaming.Event) error {
 	// Record the event in the pending events map for future ack.
 	node.pendingEvents.Store(pendingEventKey(wid, eventID), ev)
 
+	return nil
+}
+
+// routeStop appends a stop to worker wid's stream only while the run the stop
+// targets holds key. A stop that finds no run, or a run admitted after it, is
+// settled without reaching a worker, so a replayed stop never stops a later
+// run of the same key. A stop whose worker stream has no Redis key stays
+// pending, and the sink redelivers it so routing can find the key's owner
+// again; dropping it would leave the run going.
+func (node *Node) routeStop(stream *streaming.Stream, wid, key string, ev *streaming.Event) error {
+	ctx := context.Background()
+	eventID, err := streamwire.GuardedAdd(
+		ctx,
+		stream,
+		ev.EventName,
+		marshalEnvelope(node.ID, ev.Payload),
+		streamwire.Guard{
+			Script: routeStopScript,
+			Keys: []string{
+				fmt.Sprintf("pulse:stream:%s:lifecycle", node.poolStream.Name),
+				rmapContentKey(node.resources.jobPayloads),
+				rmapContentKey(node.resources.jobPending),
+				jobAdmissionsKey(node.resources.dispatches),
+			},
+			Args: []any{"active", node.resources.generation, key, ev.ID},
+		},
+	)
+	if redis.HasErrorPrefix(err, "STOPNOTCURRENT") {
+		node.logger.Debug("routeStop: stop does not target the key's current run", "id", ev.ID, "key", key, "reason", err.Error())
+		if err := node.settlePoolEvent(ctx, ev); err != nil {
+			return fmt.Errorf("routeStop: acknowledge stop %s for a finished run: %w", ev.ID, err)
+		}
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("routeStop: add stop %s to worker stream %q: %w", ev.ID, workerStreamName(wid), poolBoundaryError(err))
+	}
+	if eventID == "" {
+		node.logger.Debug("routeStop: worker stream is missing, stop stays pending", "id", ev.ID, "key", key, "worker", wid)
+		return nil
+	}
+	node.logger.Debug("routed", "event", ev.EventName, "id", ev.ID, "worker", wid, "worker-event-id", eventID)
+	node.pendingEvents.Store(pendingEventKey(wid, eventID), ev)
 	return nil
 }
 

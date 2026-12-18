@@ -9,6 +9,7 @@ import (
 	"time"
 
 	redis "github.com/redis/go-redis/v9"
+	"goa.design/pulse/internal/streamwire"
 	"goa.design/pulse/pulse"
 	"goa.design/pulse/streaming/options"
 )
@@ -226,7 +227,7 @@ func (s *Stream) NewSink(ctx context.Context, name string, opts ...options.Sink)
 // extending it.
 func (s *Stream) Add(ctx context.Context, name string, payload []byte, opts ...options.AddEvent) (string, error) {
 	o := options.ParseAddEventOptions(opts...)
-	res, err := s.addEvent(ctx, name, payload, o.OnlyIfStreamExists, o.Topic)
+	res, err := s.addEvent(ctx, name, payload, o.OnlyIfStreamExists, o.Topic, streamwire.NoGuard)
 	if err != nil {
 		err = fmt.Errorf("failed to add event: %w", err)
 		s.logger.Error(err, "event", name)

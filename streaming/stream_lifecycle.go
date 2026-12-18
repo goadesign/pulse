@@ -12,6 +12,7 @@ import (
 	"time"
 
 	redis "github.com/redis/go-redis/v9"
+	"goa.design/pulse/internal/streamwire"
 )
 
 const (
@@ -213,86 +214,7 @@ return 1
 
 	// addStreamEventScript verifies the generation, appends one event, and
 	// applies stream/recovery retention in one Redis operation.
-	addStreamEventScript = redis.NewScript(`
-if redis.call("HGET", KEYS[1], "state") ~= ARGV[1]
-or redis.call("HGET", KEYS[1], "generation") ~= ARGV[2]
-or redis.call("HGET", KEYS[1], ARGV[11]) ~= KEYS[2] then
-    return redis.error_reply("STREAMDESTROYED")
-end
-if redis.call("HGET", KEYS[1], ARGV[13]) ~= ARGV[14] then
-    return redis.error_reply("STREAMCONFIGMISMATCH")
-end
-local deadline = redis.call("HGET", KEYS[1], ARGV[12])
-if deadline then
-    local now = redis.call("TIME")
-    local now_ms = tonumber(now[1]) * 1000 + math.floor(tonumber(now[2]) / 1000)
-    if now_ms >= tonumber(deadline) then
-        return redis.error_reply("DEADLINEELAPSED")
-    end
-    if tonumber(ARGV[9]) > 0 then
-        return redis.error_reply("STREAMDEADLINECONFLICT")
-    end
-end
-if ARGV[6] == "1" and redis.call("EXISTS", KEYS[2]) == 0 then
-    return {0}
-end
-
-local id
-if ARGV[3] == "0" and ARGV[7] == "1" then
-    if ARGV[6] == "1" then
-        id = redis.call("XADD", KEYS[2], "NOMKSTREAM", "*", "n", ARGV[4], "p", ARGV[5], "t", ARGV[8])
-    else
-        id = redis.call("XADD", KEYS[2], "*", "n", ARGV[4], "p", ARGV[5], "t", ARGV[8])
-    end
-elseif ARGV[3] == "0" then
-    if ARGV[6] == "1" then
-        id = redis.call("XADD", KEYS[2], "NOMKSTREAM", "*", "n", ARGV[4], "p", ARGV[5])
-    else
-        id = redis.call("XADD", KEYS[2], "*", "n", ARGV[4], "p", ARGV[5])
-    end
-elseif ARGV[7] == "1" then
-    if ARGV[6] == "1" then
-        id = redis.call("XADD", KEYS[2], "NOMKSTREAM", "MAXLEN", "=", ARGV[3], "*",
-            "n", ARGV[4], "p", ARGV[5], "t", ARGV[8])
-    else
-        id = redis.call("XADD", KEYS[2], "MAXLEN", "=", ARGV[3], "*",
-            "n", ARGV[4], "p", ARGV[5], "t", ARGV[8])
-    end
-else
-    if ARGV[6] == "1" then
-        id = redis.call("XADD", KEYS[2], "NOMKSTREAM", "MAXLEN", "=", ARGV[3], "*",
-            "n", ARGV[4], "p", ARGV[5])
-    else
-        id = redis.call("XADD", KEYS[2], "MAXLEN", "=", ARGV[3], "*",
-            "n", ARGV[4], "p", ARGV[5])
-    end
-end
-
-local ttl = tonumber(ARGV[9])
-if deadline then
-    redis.call("HSET", KEYS[3], "=deadline", deadline)
-    redis.call("SADD", KEYS[4], KEYS[3])
-    redis.call("PEXPIREAT", KEYS[2], deadline)
-    redis.call("PEXPIREAT", KEYS[3], deadline)
-    redis.call("PEXPIREAT", KEYS[4], deadline)
-elseif ttl > 0 then
-    if ARGV[10] == "1" then
-        local now = redis.call("TIME")
-        local expiry_deadline = tonumber(now[1]) * 1000 + math.floor(tonumber(now[2]) / 1000) + ttl
-        redis.call("HSET", KEYS[3], "=deadline", expiry_deadline)
-        redis.call("SADD", KEYS[4], KEYS[3])
-        redis.call("PEXPIRE", KEYS[2], ttl)
-        local resources = redis.call("SMEMBERS", KEYS[4])
-        for _, resource in ipairs(resources) do
-            redis.call("PEXPIRE", resource, ttl)
-        end
-        redis.call("PEXPIRE", KEYS[4], ttl)
-    elseif redis.call("PTTL", KEYS[2]) == -1 then
-        redis.call("PEXPIRE", KEYS[2], ttl)
-    end
-end
-return {1, id}
-`)
+	addStreamEventScript = streamwire.AddScript
 
 	// removeStreamEventsScript prevents stale Stream values from deleting
 	// events in a newer incarnation.
@@ -305,6 +227,21 @@ end
 return redis.call("XDEL", KEYS[2], unpack(ARGV, 4))
 `)
 )
+
+// init lets package pool append a stop to a worker stream only while the run
+// the stop targets holds its job key, checked in the same Redis step. The
+// append is exactly the one Add makes with WithOnlyIfStreamExists.
+func init() {
+	streamwire.GuardedAdd = func(
+		ctx context.Context,
+		stream any,
+		name string,
+		payload []byte,
+		guard streamwire.Guard,
+	) (string, error) {
+		return stream.(*Stream).addEvent(ctx, name, payload, true, "", guard)
+	}
+}
 
 // establishStreamGeneration linearizes the first caller-context operation
 // against Destroy and claims or adopts the generation retention contract.
@@ -520,6 +457,7 @@ func (s *Stream) addEvent(
 	payload []byte,
 	onlyIfExists bool,
 	topic string,
+	guard streamwire.Guard,
 ) (string, error) {
 	var err error
 	if onlyIfExists {
@@ -530,13 +468,13 @@ func (s *Stream) addEvent(
 	if err != nil {
 		return "", err
 	}
-	result, err := s.runAddEvent(ctx, name, payload, onlyIfExists, topic)
+	result, err := s.runAddEvent(ctx, name, payload, onlyIfExists, topic, guard)
 	if err != nil {
 		addErr := s.lifecycleError(err)
 		if !s.reestablishLostGenesis(ctx, addErr) {
 			return "", addErr
 		}
-		if result, err = s.runAddEvent(ctx, name, payload, onlyIfExists, topic); err != nil {
+		if result, err = s.runAddEvent(ctx, name, payload, onlyIfExists, topic, guard); err != nil {
 			return "", s.lifecycleError(err)
 		}
 	}
@@ -560,37 +498,41 @@ func (s *Stream) addEvent(
 	return id, nil
 }
 
-// runAddEvent executes the fenced publication script once.
+// runAddEvent executes the fenced publication script once, with the guard's
+// keys and arguments after the append's.
 func (s *Stream) runAddEvent(
 	ctx context.Context,
 	name string,
 	payload []byte,
 	onlyIfExists bool,
 	topic string,
+	guard streamwire.Guard,
 ) ([]any, error) {
-	return addStreamEventScript.Run(
+	return guard.Script.Run(
 		ctx,
 		s.rdb,
-		[]string{
+		append([]string{
 			s.lifecycleKey,
 			s.key,
 			recoveryCursorKey(s),
 			streamResourceRegistryKey(s),
-		},
-		streamStateActive,
-		s.generation,
-		strconv.Itoa(s.maxLen),
-		name,
-		payload,
-		boolString(onlyIfExists),
-		boolString(topic != ""),
-		topic,
-		strconv.FormatInt(s.ttl.Milliseconds(), 10),
-		boolString(s.ttlSliding),
-		streamPhysicalKey,
-		streamDeadlineKey,
-		streamConfigKey,
-		s.retention,
+		}, guard.Keys...),
+		append([]any{
+			streamStateActive,
+			s.generation,
+			strconv.Itoa(s.maxLen),
+			name,
+			payload,
+			boolString(onlyIfExists),
+			boolString(topic != ""),
+			topic,
+			strconv.FormatInt(s.ttl.Milliseconds(), 10),
+			boolString(s.ttlSliding),
+			streamPhysicalKey,
+			streamDeadlineKey,
+			streamConfigKey,
+			s.retention,
+		}, guard.Args...)...,
 	).Slice()
 }
 

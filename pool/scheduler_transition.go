@@ -180,7 +180,8 @@ return ""
 `)
 
 	// dispatchScheduledJobScript admits the exact persisted scheduler dispatch
-	// only while the transition owner/fence is live.
+	// only while the transition owner/fence is live, and records the key's
+	// admission entry as luaDispatchJob does.
 	dispatchScheduledJobScript = rmapwire.NewScript(`
 if redis.call("HGET", KEYS[1], "state") ~= ARGV[1]
 or redis.call("HGET", KEYS[1], "generation") ~= ARGV[2] then
@@ -236,6 +237,7 @@ redis.call("HSET", KEYS[6],
     "error", "")
 redis.call("SADD", KEYS[7], KEYS[6])
 redis.call("HSET", KEYS[4], ARGV[6], ARGV[7])
+redis.call("HSET", KEYS[8], ARGV[6], event_id)
 local rev = publishSet(KEYS[4], KEYS[5], ARGV[6], ARGV[7])
 return {1, event_id, "", ""}
 `)
@@ -487,6 +489,7 @@ func (sched *scheduler) publishDispatchRecord(
 			rmapUpdateChannel(sched.node.resources.jobPending),
 			dispatchRecordKey(sched.node.resources.dispatches, dispatchID),
 			dispatchActiveKey(sched.node.resources.dispatches),
+			jobAdmissionsKey(sched.node.resources.dispatches),
 			rmapContentKey(sched.node.resources.nodeKeepAlive),
 		},
 		"active",

@@ -650,6 +650,8 @@ func (w *Worker) cleanupFailedStart(ctx context.Context, key string) error {
 			rmapUpdateChannel(w.node.resources.jobPayloads),
 			rmapContentKey(w.node.resources.workers),
 			rmapContentKey(w.node.resources.workerCleanup),
+			rmapContentKey(w.node.resources.jobPending),
+			jobAdmissionsKey(w.node.resources.dispatches),
 			rmapContentKey(w.node.resources.nodeKeepAlive),
 		},
 		w.node.resources.generation,
