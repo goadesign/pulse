@@ -6,6 +6,7 @@ package pool
 import (
 	redis "github.com/redis/go-redis/v9"
 	"goa.design/pulse/internal/rmapwire"
+	"goa.design/pulse/internal/streamwire"
 )
 
 const (
@@ -21,6 +22,17 @@ const (
 // fence may be installed. Composing scripts append the node keep-alive content
 // key as the last KEYS entry and the node heartbeat field plus node-cleanup
 // field as the last two ARGV entries.
+// admissionFieldPrefix starts every admission field in the dispatch map's
+// content hash. The hash is the map's content, where rmapwire reserves the
+// fields "=rev" and "=kind" and pool cleanup increments "=rev" when it
+// deletes the map. A job key that starts with "=" (the scheduler does not
+// reject one) must not name one of those fields.
+const admissionFieldPrefix = "admission:"
+
+// admissionField is the Lua expression prefix that turns a job key into its
+// admission field, as in admissionField + "ARGV[1]".
+const admissionField = `"` + admissionFieldPrefix + `" .. `
+
 const nodeLivenessFenceLua = `
 local node_keepalive = KEYS[#KEYS]
 if not redis.call("HGET", node_keepalive, ARGV[#ARGV - 1])
@@ -31,8 +43,9 @@ end
 
 var (
 	// luaDispatchJob atomically resolves an exact dispatch retry or admits one
-	// new dispatch by writing its durable record, job-key index, and stream
-	// event at one Redis linearization point.
+	// new dispatch by writing its durable record, job-key index, stream event,
+	// and the key's admission entry (the event's ID) at one Redis
+	// linearization point.
 	luaDispatchJob = rmapwire.NewScript(`
 if redis.call("HGET", KEYS[1], "state") ~= ARGV[3]
 or redis.call("HGET", KEYS[1], "generation") ~= ARGV[4] then
@@ -87,13 +100,16 @@ redis.call("HSET", KEYS[5],
     "error", "")
 redis.call("SADD", KEYS[6], KEYS[5])
 redis.call("HSET", KEYS[3], ARGV[1], ARGV[2])
+redis.call("HSET", KEYS[7], ` + admissionField + `ARGV[1], event_id)
 local rev = publishSet(KEYS[3], KEYS[4], ARGV[1], ARGV[2])
 return {1, event_id, "", ""}
 `)
 
 	// luaSettleDispatch atomically records the immutable terminal outcome,
 	// clears admission, acknowledges the sink event, advances its durable
-	// recovery cursor, and deletes the settled event.
+	// recovery cursor, and deletes the settled event. A dispatch that settles
+	// without a saved payload never started or already ended, so the key's
+	// admission entry is deleted with it.
 	luaSettleDispatch = rmapwire.NewScript(`
 if redis.call("HGET", KEYS[1], "state") ~= ARGV[3]
 or redis.call("HGET", KEYS[1], "generation") ~= ARGV[4] then
@@ -130,6 +146,9 @@ redis.call("SREM", KEYS[5], KEYS[4])
 redis.call("PEXPIRE", KEYS[4], ARGV[9])
 redis.call("HDEL", KEYS[2], ARGV[1])
 local rev = publishDel(KEYS[2], KEYS[3], ARGV[1])
+if redis.call("HEXISTS", KEYS[6], ARGV[1]) == 0 then
+    redis.call("HDEL", KEYS[7], ` + admissionField + `ARGV[1])
+end
 redis.call("XACK", stream, ARGV[8], event_id)
 local pending = redis.call("XPENDING", stream, ARGV[8])
 local cursor
@@ -198,6 +217,47 @@ end
 return 0
 `)
 
+	// routeStopScript appends a stop to its owner's worker stream only while
+	// the run the stop targets holds the job key. The pool stream orders
+	// every admission and every stop, so that run is the key's current run
+	// when its admission entry precedes the stop entry. A key with no saved
+	// payload and no pending dispatch has no run. A run admitted by a node
+	// that predates admission records has none; its stop is routed by key
+	// alone, as before. Checking and appending in one Redis step keeps a
+	// later run's start from landing on the worker stream ahead of a stop
+	// that was checked against the earlier run.
+	routeStopScript = streamwire.NewGuardScript(`
+if redis.call("HGET", KEYS[1], "state") ~= ARGV[1]
+or redis.call("HGET", KEYS[1], "generation") ~= ARGV[2] then
+    return redis.error_reply("POOLGENERATIONLOST")
+end
+local job = ARGV[3]
+if redis.call("HEXISTS", KEYS[2], job) == 0
+and redis.call("HEXISTS", KEYS[3], job) == 0 then
+    return redis.error_reply("STOPNOTCURRENT no run holds the job key")
+end
+local admitted = redis.call("HGET", KEYS[4], ` + admissionField + `job)
+if not admitted then
+    return
+end
+local admitted_ms, admitted_seq = string.match(admitted, "^(%d+)-(%d+)$")
+local stop_ms, stop_seq = string.match(ARGV[4], "^(%d+)-(%d+)$")
+if not admitted_ms or not stop_ms then
+    return redis.error_reply("INVALIDSTREAMID admission " .. admitted .. " stop " .. ARGV[4])
+end
+-- Stream ID parts are decimal without leading zeros: the longer is larger.
+local function after(a, b)
+    if #a ~= #b then
+        return #a > #b
+    end
+    return a > b
+end
+if after(admitted_ms, stop_ms)
+or (admitted_ms == stop_ms and after(admitted_seq, stop_seq)) then
+    return redis.error_reply("STOPNOTCURRENT the job key's run was admitted after the stop")
+end
+`)
+
 	// claimRequeuedStartScript claims an existing saved job payload for a
 	// Requeued: true start delivery. When stopJob or failed-start cleanup has
 	// already deleted the payload (and no new pending dispatch exists), it
@@ -263,8 +323,9 @@ return 1
 	// cleanupFailedStartScript atomically verifies pool, node, and worker
 	// liveness, confirms no other worker has taken over the job key, removes
 	// this worker's ownership, deletes the durable payload, and publishes both
-	// rmap updates. A worker may publish terminal Start failure or acknowledge
-	// Stop only after this idempotent recipe succeeds.
+	// rmap updates. Without a pending dispatch the run has ended, so it also
+	// deletes the key's admission entry. A worker may publish terminal Start
+	// failure or acknowledge Stop only after this idempotent recipe succeeds.
 	cleanupFailedStartScript = rmapwire.NewScript(`
 if redis.call("HGET", KEYS[1], "state") ~= ARGV[4]
 or redis.call("HGET", KEYS[1], "generation") ~= ARGV[1] then
@@ -323,6 +384,9 @@ end
 
 if redis.call("HDEL", KEYS[4], job) == 1 then
     local rev = publishDel(KEYS[4], KEYS[5], job)
+end
+if redis.call("HEXISTS", KEYS[8], job) == 0 then
+    redis.call("HDEL", KEYS[9], ` + admissionField + `job)
 end
 return 1
 `)

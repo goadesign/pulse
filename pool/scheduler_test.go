@@ -506,6 +506,8 @@ func TestStopJobSurvivesWorkerOutagePastPendingEventTTL(t *testing.T) {
 		require.Eventually(t, func() bool {
 			return len(firstWorker.Jobs()) == 1
 		}, time.Second, time.Millisecond)
+		require.True(t, rdb.HExists(ctx, jobAdmissionsKey(node.resources.dispatches), admissionFieldPrefix+jobKey).Val(),
+			"the stop below must pass the admission check after the requeue")
 
 		// Remove the sole worker so the job is requeued with no active worker
 		// available, then retire the job from the schedule and wait past
