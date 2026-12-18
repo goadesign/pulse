@@ -36,6 +36,12 @@ type (
 // stopReplayKey is the job key every replay case dispatches and stops.
 const stopReplayKey = "reused-key"
 
+// deleteMapScript deletes one map the way pool cleanup does.
+var deleteMapScript = rmapwire.NewScript(`
+deleteMap(KEYS[1], KEYS[2])
+return 1
+`)
+
 // TestReplayedStopOnlyStopsItsRun checks that a stop delivered again after
 // its routing node disappeared reaches the run it targeted and never a later
 // run of the same key, and that routing never settles a stop it could not
@@ -182,12 +188,6 @@ func TestAdmissionFieldsKeepDispatchMapDeletable(t *testing.T) {
 	}).Err(), "pool cleanup deletes the dispatch map")
 	require.NoError(t, node.Close(ctx))
 }
-
-// deleteMapScript deletes one map the way pool cleanup does.
-var deleteMapScript = rmapwire.NewScript(`
-deleteMap(KEYS[1], KEYS[2])
-return 1
-`)
 
 // newStopReplay starts a node and one worker for t.
 func newStopReplay(t *testing.T) *stopReplay {
