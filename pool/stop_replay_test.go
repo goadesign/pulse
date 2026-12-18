@@ -2,6 +2,7 @@ package pool
 
 import (
 	"context"
+	"encoding/hex"
 	"fmt"
 	"strconv"
 	"strings"
@@ -9,9 +10,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/oklog/ulid/v2"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"goa.design/pulse/internal/rmapwire"
 	"goa.design/pulse/streaming"
 	ptesting "goa.design/pulse/testing"
 )
@@ -46,12 +49,12 @@ func TestReplayedStopOnlyStopsItsRun(t *testing.T) {
 		require.Eventually(t, func() bool {
 			return s.stops.Load() == 1 && len(s.worker.Jobs()) == 0 && !s.hasRun()
 		}, max, delay)
-		assert.False(t, s.rdb.HExists(s.ctx, s.admissions, stopReplayKey).Val(),
+		assert.False(t, s.rdb.HExists(s.ctx, s.admissions, admissionFieldPrefix+stopReplayKey).Val(),
 			"an ended run keeps no admission entry")
 
 		second, err := s.node.DispatchJobOnce(s.ctx, "second-dispatch", stopReplayKey, []byte("second"))
 		require.NoError(t, err)
-		assert.Equal(t, second, s.rdb.HGet(s.ctx, s.admissions, stopReplayKey).Val())
+		assert.Equal(t, second, s.rdb.HGet(s.ctx, s.admissions, admissionFieldPrefix+stopReplayKey).Val())
 
 		// The first stop was published after the first admission and before
 		// the second, as is the entry right after the first admission.
@@ -89,14 +92,16 @@ func TestReplayedStopOnlyStopsItsRun(t *testing.T) {
 		require.NoError(t, err)
 		// A node older than admission entries admits without writing one,
 		// and an older worker leaves the entry of a run it stopped.
-		require.NoError(t, s.rdb.HDel(s.ctx, s.admissions, stopReplayKey).Err())
-		require.NoError(t, s.rdb.HSet(s.ctx, s.admissions, "left-by-older-worker", admitted).Err())
+		require.NoError(t, s.rdb.HDel(s.ctx, s.admissions, admissionFieldPrefix+stopReplayKey).Err())
+		require.NoError(t, s.rdb.HSet(s.ctx, s.admissions, admissionFieldPrefix+"left-by-older-worker", admitted).Err())
 
 		_, err = s.replay(previousStreamID(t, admitted))
 		require.NoError(t, err)
 		require.Eventually(t, func() bool {
 			return s.stops.Load() == 1 && len(s.worker.Jobs()) == 0 && !s.hasRun()
 		}, max, delay, "routing fell back to the key alone")
+		// Pool cleanup is the code v1.11.1 runs, so this is also what an
+		// older node leaves behind when it removes the pool.
 		require.NoError(t, s.node.Shutdown(s.ctx))
 		assert.Zero(t, s.rdb.Exists(s.ctx, s.admissions).Val(),
 			"pool cleanup deletes every admission entry")
@@ -120,7 +125,7 @@ func TestReplayedStopOnlyStopsItsRun(t *testing.T) {
 		s := newStopReplay(t)
 		admitted, err := s.node.DispatchJobOnce(s.ctx, "dispatch", stopReplayKey, []byte("run"))
 		require.NoError(t, err)
-		require.NoError(t, s.rdb.HSet(s.ctx, s.admissions, stopReplayKey, "not-a-stream-id").Err())
+		require.NoError(t, s.rdb.HSet(s.ctx, s.admissions, admissionFieldPrefix+stopReplayKey, "not-a-stream-id").Err())
 
 		acks, err := s.replay(nextStreamID(t, admitted))
 		require.ErrorContains(t, err, "INVALIDSTREAMID")
@@ -129,6 +134,60 @@ func TestReplayedStopOnlyStopsItsRun(t *testing.T) {
 		require.NoError(t, s.node.Shutdown(s.ctx))
 	})
 }
+
+// TestAdmissionFieldsKeepDispatchMapDeletable checks that a job key naming a
+// field rmapwire reserves cannot put an admission entry in that field. Pool
+// cleanup deletes the dispatch map with deleteMap, which increments "=rev";
+// a stream ID there would make the pool impossible to delete. The scheduler,
+// unlike DispatchJob, accepts a key that starts with "=".
+func TestAdmissionFieldsKeepDispatchMapDeletable(t *testing.T) {
+	rdb := ptesting.NewRedisClient(t)
+	defer ptesting.CleanupRedis(t, rdb, false, "")
+	ctx := ptesting.NewTestContext(t)
+	node := newTestNode(t, ctx, rdb, ulid.Make().String())
+	producer := newTestProducer("schedule", func() (*JobPlan, error) {
+		return &JobPlan{}, nil
+	})
+	encodedName := hex.EncodeToString([]byte(producer.Name()))
+	sched := &scheduler{
+		name:             node.PoolName + ":schedule",
+		interval:         time.Second,
+		producer:         producer,
+		node:             node,
+		keyPrefix:        encodedName + ":",
+		transitionPrefix: "=transition:" + encodedName + ":",
+		owner:            "test-" + ulid.Make().String(),
+		lease:            node.workerTTL,
+		logger:           node.logger,
+	}
+	fence := claimTestSchedulerTransition(t, ctx, sched)
+
+	// The scheduled admission writes its entry before it publishes the
+	// pending map. Publishing a pending entry named "=rev" fails there, a
+	// scheduler limit older than admission entries, so only the dispatch map
+	// is checked.
+	if _, err := sched.publishDispatchRecord(ctx, fence, "scheduler-"+ulid.Make().String(), &Job{
+		Key: "=rev", Payload: []byte("payload"),
+	}); err != nil {
+		t.Logf("scheduled dispatch of a reserved key: %v", err)
+	}
+	admissions := jobAdmissionsKey(node.resources.dispatches)
+	fields, err := rdb.HKeys(ctx, admissions).Result()
+	require.NoError(t, err)
+	for _, field := range fields {
+		assert.True(t, strings.HasPrefix(field, admissionFieldPrefix), "dispatch map field %q", field)
+	}
+	require.NoError(t, deleteMapScript.Run(ctx, rdb, []string{
+		admissions, rmapUpdateChannel(node.resources.dispatches),
+	}).Err(), "pool cleanup deletes the dispatch map")
+	require.NoError(t, node.Close(ctx))
+}
+
+// deleteMapScript deletes one map the way pool cleanup does.
+var deleteMapScript = rmapwire.NewScript(`
+deleteMap(KEYS[1], KEYS[2])
+return 1
+`)
 
 // newStopReplay starts a node and one worker for t.
 func newStopReplay(t *testing.T) *stopReplay {

@@ -237,7 +237,7 @@ redis.call("HSET", KEYS[6],
     "error", "")
 redis.call("SADD", KEYS[7], KEYS[6])
 redis.call("HSET", KEYS[4], ARGV[6], ARGV[7])
-redis.call("HSET", KEYS[8], ARGV[6], event_id)
+redis.call("HSET", KEYS[8], ` + admissionField + `ARGV[6], event_id)
 local rev = publishSet(KEYS[4], KEYS[5], ARGV[6], ARGV[7])
 return {1, event_id, "", ""}
 `)

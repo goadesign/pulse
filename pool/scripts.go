@@ -22,6 +22,17 @@ const (
 // fence may be installed. Composing scripts append the node keep-alive content
 // key as the last KEYS entry and the node heartbeat field plus node-cleanup
 // field as the last two ARGV entries.
+// admissionFieldPrefix starts every admission field in the dispatch map's
+// content hash. The hash is the map's content, where rmapwire reserves the
+// fields "=rev" and "=kind" and pool cleanup increments "=rev" when it
+// deletes the map. A job key that starts with "=" (the scheduler does not
+// reject one) must not name one of those fields.
+const admissionFieldPrefix = "admission:"
+
+// admissionField is the Lua expression prefix that turns a job key into its
+// admission field, as in admissionField + "ARGV[1]".
+const admissionField = `"` + admissionFieldPrefix + `" .. `
+
 const nodeLivenessFenceLua = `
 local node_keepalive = KEYS[#KEYS]
 if not redis.call("HGET", node_keepalive, ARGV[#ARGV - 1])
@@ -89,7 +100,7 @@ redis.call("HSET", KEYS[5],
     "error", "")
 redis.call("SADD", KEYS[6], KEYS[5])
 redis.call("HSET", KEYS[3], ARGV[1], ARGV[2])
-redis.call("HSET", KEYS[7], ARGV[1], event_id)
+redis.call("HSET", KEYS[7], ` + admissionField + `ARGV[1], event_id)
 local rev = publishSet(KEYS[3], KEYS[4], ARGV[1], ARGV[2])
 return {1, event_id, "", ""}
 `)
@@ -136,7 +147,7 @@ redis.call("PEXPIRE", KEYS[4], ARGV[9])
 redis.call("HDEL", KEYS[2], ARGV[1])
 local rev = publishDel(KEYS[2], KEYS[3], ARGV[1])
 if redis.call("HEXISTS", KEYS[6], ARGV[1]) == 0 then
-    redis.call("HDEL", KEYS[7], ARGV[1])
+    redis.call("HDEL", KEYS[7], ` + admissionField + `ARGV[1])
 end
 redis.call("XACK", stream, ARGV[8], event_id)
 local pending = redis.call("XPENDING", stream, ARGV[8])
@@ -225,7 +236,7 @@ if redis.call("HEXISTS", KEYS[2], job) == 0
 and redis.call("HEXISTS", KEYS[3], job) == 0 then
     return redis.error_reply("STOPNOTCURRENT no run holds the job key")
 end
-local admitted = redis.call("HGET", KEYS[4], job)
+local admitted = redis.call("HGET", KEYS[4], ` + admissionField + `job)
 if not admitted then
     return
 end
@@ -375,7 +386,7 @@ if redis.call("HDEL", KEYS[4], job) == 1 then
     local rev = publishDel(KEYS[4], KEYS[5], job)
 end
 if redis.call("HEXISTS", KEYS[8], job) == 0 then
-    redis.call("HDEL", KEYS[9], job)
+    redis.call("HDEL", KEYS[9], ` + admissionField + `job)
 end
 return 1
 `)

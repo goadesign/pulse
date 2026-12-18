@@ -1031,13 +1031,21 @@ func dispatchActiveKey(resource string) string {
 	return fmt.Sprintf("pulse:pool:dispatch:%s:active", hex.EncodeToString([]byte(resource)))
 }
 
-// jobAdmissionsKey names the hash that maps each job key to the pool-stream ID
-// of the start event that admitted its current run. The pool stream orders
+// jobAdmissionsKey names the hash that maps each job key, as its
+// admissionFieldPrefix field, to the pool-stream ID of the start event that
+// admitted its current run. The pool stream orders
 // every admission and stop, so a stop applies to a run only when the run's
 // admission precedes it. An entry exists only while the key has a saved
 // payload or a pending dispatch.
+//
+// The hash is the content hash of the generation's dispatch map. No node
+// joins that map, and pool cleanup in every release since v1.10.0 deletes it
+// with the pool's other maps, so a pool removed by an older node leaves no
+// admission entries behind. Adopting a pre-generation pool requires the hash
+// to be empty, and later generations use qualified names, so it never holds
+// another generation's entries.
 func jobAdmissionsKey(resource string) string {
-	return fmt.Sprintf("pulse:pool:dispatch:%s:admissions", hex.EncodeToString([]byte(resource)))
+	return rmapContentKey(resource)
 }
 
 // poolBoundaryError maps Redis-owned pool contracts to typed public errors.
