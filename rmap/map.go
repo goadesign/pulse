@@ -136,7 +136,7 @@ func Join(ctx context.Context, name string, rdb *redis.Client, opts ...MapOption
 	sm := &Map{
 		Name:                 name,
 		chankey:              fmt.Sprintf("map:%s:updates", name),
-		hashkey:              fmt.Sprintf("map:%s:content", name),
+		hashkey:              mapContentKey(name),
 		ttl:                  o.TTL,
 		ttlSliding:           o.TTLSliding,
 		done:                 make(chan struct{}),
@@ -751,6 +751,11 @@ var redisKeyRegex = regexp.MustCompile(`^[^ \0\*\?\[\]]{1,512}$`)
 
 func isValidRedisKeyName(key string) bool {
 	return redisKeyRegex.MatchString(key)
+}
+
+// mapContentKey names the Redis hash holding the map's committed contents.
+func mapContentKey(name string) string {
+	return "map:" + name + ":content"
 }
 
 // unpackString reads a length-prefixed string from a buffer using struct.pack
