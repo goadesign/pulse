@@ -114,7 +114,13 @@ boundaries.
 `Get`, `GetValues`, `Keys`, `Len`, and `Map` read the replica's in-memory copy,
 so they cost no network call. Each replica applies changes as Redis
 broadcasts them, which means a write that has just completed through *another*
-process may not be in this copy yet. Two methods order reads after writes:
+process may not be in this copy yet. Three operations order reads after writes:
+
+* `ReadFields` returns the requested fields from Redis in one read without
+  joining the map or refreshing a replica. Use it when you know the fields you
+  need and won't subscribe to changes. For example, `rmap.ReadFields(ctx,
+  "settings", rdb, "theme")` reads the stored theme. The returned map omits
+  `"theme"` if it is missing and includes it if it holds an empty string.
 
 * `Sync` reads the whole map from Redis once and replaces the local copy when
   Redis holds newer data, so the reads that follow include every write that
